@@ -1,3 +1,4 @@
+import http.client
 import json
 import threading
 import unittest
@@ -10,6 +11,7 @@ from gemini_bridge.progress_sync import (
     authorize_feed_request,
     feed_response_payload,
     instance_id,
+    sanitize_progress_item,
 )
 
 
@@ -198,6 +200,62 @@ class ProgressSyncTests(unittest.TestCase):
             cache = PeerProgressCache(timeout=0.3)
             out = cache.merge(d, local, sync_fetch=True)
             self.assertEqual(out, local)
+
+    def test_non_ascii_auth_header_returns_unauthorized(self):
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "progress_sync.json").write_text(
+                json.dumps({"label": "Laptop", "token": "a" * 32}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                authorize_feed_request({"Authorization": "Bearer 非法中文令牌"}, d),
+                "unauthorized",
+            )
+
+    def test_http_exception_resets_in_flight_flag(self):
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "progress_sync.json").write_text(
+                json.dumps(
+                    {
+                        "label": "Laptop",
+                        "token": "x" * 32,
+                        "peers": [
+                            {
+                                "label": "工位",
+                                "url": "http://127.0.0.1:18765/progress-feed",
+                                "token": "x" * 32,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cache = PeerProgressCache(timeout=0.3)
+
+            def _raise_incomplete(req):
+                raise http.client.IncompleteRead(b"partial")
+
+            cache._open_url = _raise_incomplete
+            cache.merge(d, [], sync_fetch=True)
+            self.assertEqual(len(cache._states), 1)
+            st = next(iter(cache._states.values()))
+            self.assertFalse(st.in_flight)
+            self.assertEqual(st.failures, 1)
+
+    def test_sanitize_progress_item_clamps_plan(self):
+        raw = {
+            "id": "p1",
+            "stage": "edit",
+            "summary": "s" * 400,
+            "plan": [{"item": "ok", "status": "done"}, "bad-entry", {"item": ""}],
+            "needAttention": 1,
+        }
+        clean = sanitize_progress_item(raw)
+        self.assertEqual(len(clean["summary"]), 240)
+        self.assertEqual(clean["plan"], [{"item": "ok", "status": "done"}])
+        self.assertTrue(clean["needAttention"])
 
 
 if __name__ == "__main__":

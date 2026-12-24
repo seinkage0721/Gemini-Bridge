@@ -14722,9 +14722,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         pushUnique(paragraphs, seenParagraphs, p.textContent, 240);
       }
       if (headings.length === 0 && paragraphs.length === 0) {
-        const rawText = cleanNativeThoughtText(node.textContent);
-        if (rawText) {
-          for (const line of rawText.split(/\n+/).slice(0, 12)) {
+        const rawText = String(node.textContent ?? "").replace(/\u200b/g, "");
+        if (rawText.trim()) {
+          for (const line of rawText.split(/\r?\n+/).slice(0, 12)) {
             pushUnique(paragraphs, seenParagraphs, line, 240);
           }
         }
@@ -14781,15 +14781,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         }
       }
 
-      const mainTextEl = respEl.querySelector?.("message-content, .markdown-main-panel");
-      const hasMainText = Boolean(mainTextEl && cleanNativeThoughtText(mainTextEl.textContent).length > 0);
-      const thoughtIdleWhileAnswering = hasMainText && now - meta.lastChangeAt > 1200;
-      const isLive = Boolean(
-        isLast &&
-          (generatingNow || respBusy) &&
-          !settled &&
-          !thoughtIdleWhileAnswering
-      );
+      let isLive = false;
+      if (isLast && (generatingNow || respBusy) && !settled) {
+        const mainTextEl = respEl.querySelector?.("message-content, .markdown-main-panel");
+        const hasMainText = Boolean(mainTextEl && cleanNativeThoughtText(mainTextEl.textContent).length > 0);
+        const thoughtIdleWhileAnswering = hasMainText && now - meta.lastChangeAt > 1200;
+        isLive = !thoughtIdleWhileAnswering;
+      }
 
       if (!isLive && meta.wasLive && meta.startedAt > 0 && meta.elapsedMs <= 0) {
         meta.elapsedMs = Math.max(1000, now - meta.startedAt);

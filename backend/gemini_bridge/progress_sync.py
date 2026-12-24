@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -81,7 +83,25 @@ def sanitize_progress_item(item: dict) -> dict | None:
     if not isinstance(item, dict) or not item.get("id"):
         return None
     clean = {k: item.get(k) for k in _SAFE_ITEM_KEYS if k in item}
-    if not isinstance(clean.get("plan"), list):
+    if "stage" in clean and clean["stage"] is not None:
+        clean["stage"] = _clean_text(clean["stage"], 32)
+    if "summary" in clean and clean["summary"] is not None:
+        clean["summary"] = _clean_text(clean["summary"], 240)
+    if "step" in clean and clean["step"] is not None:
+        clean["step"] = _clean_text(clean["step"], 160)
+    raw_plan = clean.get("plan")
+    if isinstance(raw_plan, list):
+        safe_plan = []
+        for entry in raw_plan[:30]:
+            if not isinstance(entry, dict):
+                continue
+            item_text = _clean_text(entry.get("item") or "", 160)
+            if not item_text:
+                continue
+            status = _clean_text(entry.get("status") or "pending", 24)
+            safe_plan.append({"item": item_text, "status": status})
+        clean["plan"] = safe_plan
+    else:
         clean["plan"] = []
     clean["needAttention"] = bool(clean.get("needAttention"))
     return clean
@@ -167,7 +187,7 @@ def authorize_feed_request(headers, directory: Path) -> str:
     if not auth.lower().startswith("bearer "):
         return "unauthorized"
     supplied = auth[7:].strip()
-    if not supplied or not hmac.compare_digest(supplied, expected):
+    if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
         return "unauthorized"
     return "ok"
 
@@ -227,10 +247,11 @@ def _should_bypass_proxy(url: str) -> bool:
 class PeerProgressCache:
     """Non-blocking background fetcher for configured peers."""
 
-    def __init__(self, *, timeout: float = HTTP_TIMEOUT):
+    def __init__(self, *, timeout: float = HTTP_TIMEOUT, max_workers: int = 4):
         self._timeout = timeout
         self._lock = threading.Lock()
         self._states: dict[tuple[str, str], _PeerState] = {}
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="gb-progress-sync")
 
     def _open_url(self, req):
         if _should_bypass_proxy(req.full_url):
@@ -273,24 +294,24 @@ class PeerProgressCache:
                                     clean["peerLabel"] = remote_label
                                     new_items.append(clean)
                                 ok = True
-        except (OSError, ValueError, urllib.error.URLError):
+        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
             ok = False
-        now = time.monotonic()
-        with self._lock:
-            st = self._states.get(state_key)
-            if st is None:
-                return
-            st.in_flight = False
-            st.last_attempt = now
-            if ok:
-                st.items = new_items
-                st.last_ok = now
-                st.failures = 0
-            else:
-                st.failures = min(st.failures + 1, 10)
-                # Drop stale cached items if peer stays unreachable for 30+ minutes.
-                if st.last_ok and now - st.last_ok > 1800:
-                    st.items = []
+        finally:
+            now = time.monotonic()
+            with self._lock:
+                st = self._states.get(state_key)
+                if st is not None:
+                    st.in_flight = False
+                    st.last_attempt = now
+                    if ok:
+                        st.items = new_items
+                        st.last_ok = now
+                        st.failures = 0
+                    else:
+                        st.failures = min(st.failures + 1, 10)
+                        # Drop stale cached items if peer stays unreachable for 30+ minutes.
+                        if st.last_ok and now - st.last_ok > 1800:
+                            st.items = []
 
     def merge(
         self,
@@ -343,12 +364,7 @@ class PeerProgressCache:
                             remote_items.extend(st.items)
             else:
                 for skey, peer in to_fetch:
-                    threading.Thread(
-                        target=self._fetch_one,
-                        args=(skey, peer, self_id),
-                        name=f"gb-progress-sync-{peer['key']}",
-                        daemon=True,
-                    ).start()
+                    self._executor.submit(self._fetch_one, skey, peer, self_id)
 
         if not remote_items:
             return list(local_items[:limit])
